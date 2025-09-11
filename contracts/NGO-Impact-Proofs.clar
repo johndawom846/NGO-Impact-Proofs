@@ -8,6 +8,11 @@
 (define-constant err-milestone-not-ready (err u106))
 (define-constant err-already-verified (err u107))
 
+(define-constant err-already-voted (err u108))
+(define-constant err-voting-closed (err u109))
+(define-constant err-insufficient-votes (err u110))
+(define-constant voting-threshold-percent u60)
+
 (define-data-var next-campaign-id uint u1)
 (define-data-var contract-balance uint u0)
 
@@ -198,3 +203,70 @@
     (try! (as-contract (stx-transfer? amount tx-sender contract-owner)))
     (var-set contract-balance (- (var-get contract-balance) amount))
     (ok true)))
+
+
+(define-map donor-contributions
+  {campaign-id: uint, donor: principal}
+  {total-amount: uint, milestones-funded: (list 10 uint)})
+
+(define-map milestone-votes
+  {campaign-id: uint, milestone-id: uint}
+  {yes-votes: uint, no-votes: uint, total-weight: uint, voting-active: bool})
+
+(define-map donor-votes
+  {campaign-id: uint, milestone-id: uint, donor: principal}
+  {vote: bool, weight: uint, voted-at: uint})
+
+(define-read-only (get-donor-contribution (campaign-id uint) (donor principal))
+  (map-get? donor-contributions {campaign-id: campaign-id, donor: donor}))
+
+(define-read-only (get-milestone-votes (campaign-id uint) (milestone-id uint))
+  (map-get? milestone-votes {campaign-id: campaign-id, milestone-id: milestone-id}))
+
+(define-read-only (get-donor-vote (campaign-id uint) (milestone-id uint) (donor principal))
+  (map-get? donor-votes {campaign-id: campaign-id, milestone-id: milestone-id, donor: donor}))
+
+(define-read-only (calculate-vote-result (campaign-id uint) (milestone-id uint))
+  (let ((vote-info (unwrap! (get-milestone-votes campaign-id milestone-id) (err u404))))
+    (if (> (get total-weight vote-info) u0)
+      (ok (>= (* (get yes-votes vote-info) u100) 
+              (* (get total-weight vote-info) voting-threshold-percent)))
+      (ok false))))
+
+(define-private (update-donor-contribution (campaign-id uint) (donor principal) (amount uint))
+  (let ((existing (default-to {total-amount: u0, milestones-funded: (list)} 
+                              (get-donor-contribution campaign-id donor))))
+    (map-set donor-contributions {campaign-id: campaign-id, donor: donor}
+      {total-amount: (+ (get total-amount existing) amount),
+       milestones-funded: (get milestones-funded existing)})))
+
+(define-public (vote-on-milestone (campaign-id uint) (milestone-id uint) (approve bool))
+  (let ((campaign-info (unwrap! (get-campaign campaign-id) err-not-found))
+        (donor-contribution (unwrap! (get-donor-contribution campaign-id tx-sender) err-unauthorized))
+        (current-votes (default-to {yes-votes: u0, no-votes: u0, total-weight: u0, voting-active: true}
+                                   (get-milestone-votes campaign-id milestone-id)))
+        (vote-weight (get total-amount donor-contribution)))
+    (begin
+      (asserts! (get active campaign-info) err-not-found)
+      (asserts! (is-eq milestone-id (get current-milestone campaign-info)) err-milestone-not-ready)
+      (asserts! (> vote-weight u0) err-unauthorized)
+      (asserts! (get voting-active current-votes) err-voting-closed)
+      (asserts! (is-none (get-donor-vote campaign-id milestone-id tx-sender)) err-already-voted)
+      (map-set donor-votes {campaign-id: campaign-id, milestone-id: milestone-id, donor: tx-sender}
+        {vote: approve, weight: vote-weight, voted-at: stacks-block-height})
+      (map-set milestone-votes {campaign-id: campaign-id, milestone-id: milestone-id}
+        {yes-votes: (+ (get yes-votes current-votes) (if approve vote-weight u0)),
+         no-votes: (+ (get no-votes current-votes) (if approve u0 vote-weight)),
+         total-weight: (+ (get total-weight current-votes) vote-weight),
+         voting-active: true})
+      (ok true))))
+
+(define-public (finalize-milestone-vote (campaign-id uint) (milestone-id uint))
+  (let ((vote-result (unwrap! (calculate-vote-result campaign-id milestone-id) err-not-found)))
+    (begin
+      (map-set milestone-votes {campaign-id: campaign-id, milestone-id: milestone-id}
+        (merge (unwrap! (get-milestone-votes campaign-id milestone-id) err-not-found)
+               {voting-active: false}))
+      (if vote-result
+        (verify-milestone campaign-id milestone-id)
+        (ok false)))))
