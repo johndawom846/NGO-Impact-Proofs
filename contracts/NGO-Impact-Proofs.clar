@@ -270,3 +270,41 @@
       (if vote-result
         (verify-milestone campaign-id milestone-id)
         (ok false)))))
+
+(define-map impact-reports
+  {campaign-id: uint, milestone-id: uint}
+  {
+    beneficiaries-served: uint,
+    resources-deployed: uint,
+    impact-description: (string-ascii 300),
+    submitted-by: principal,
+    submitted-at: uint
+  })
+
+(define-read-only (get-impact-report (campaign-id uint) (milestone-id uint))
+  (map-get? impact-reports {campaign-id: campaign-id, milestone-id: milestone-id}))
+
+(define-public (submit-impact-report 
+  (campaign-id uint) 
+  (milestone-id uint)
+  (beneficiaries-served uint)
+  (resources-deployed uint)
+  (impact-description (string-ascii 300)))
+  (let 
+    ((campaign-info (unwrap! (map-get? campaigns campaign-id) err-not-found))
+     (milestone-info (unwrap! (map-get? milestones 
+       {campaign-id: campaign-id, milestone-id: milestone-id}) err-not-found))
+     (existing-report (map-get? impact-reports {campaign-id: campaign-id, milestone-id: milestone-id})))
+    (begin
+      (asserts! (is-eq tx-sender (get ngo campaign-info)) err-unauthorized)
+      (asserts! (get verified milestone-info) err-milestone-not-ready)
+      (asserts! (is-none existing-report) err-already-exists)
+      (ok (map-set impact-reports 
+        {campaign-id: campaign-id, milestone-id: milestone-id}
+        {
+          beneficiaries-served: beneficiaries-served,
+          resources-deployed: resources-deployed,
+          impact-description: impact-description,
+          submitted-by: tx-sender,
+          submitted-at: stacks-block-height
+        })))))
